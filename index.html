@@ -4,7 +4,172 @@
   <meta charset="utf-8">
 <script>try{var st=JSON.parse(localStorage.getItem("pocketdex.v1")).settings||{},d=document.documentElement.dataset;d.theme=st.theme==="light"?"light":"dark";d.scheme=st.scheme||"graphite-green";d.bg=st.bg||"balls"}catch(e){var d=document.documentElement.dataset;d.theme="dark";d.scheme="graphite-green";d.bg="balls"}</script>
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
-  <meta name="theme-color" content="#13141a">
+  <!-- ================= FRIENDS SETUP (start here) =================
+  STATUS: the Friends feature is fully written, but no server is connected yet, so the Friends page
+  shows a preview with made-up trainers. It was tested against a local Postgres stand-in,
+  NOT against a real Supabase project.
+
+  TO SWITCH IT ON (about 10 minutes):
+   1. Create a free project at https://supabase.com
+   2. Open SQL Editor (https://supabase.com/dashboard/project/_/sql/new), paste the whole SQL script
+      from the "friends-setup-sql" block just below, and press Run. No auth settings are needed.
+   3. Copy the Project URL and the publishable key (or legacy "anon public" key) from
+      Project Settings > API Keys, or the Connect button.
+   4. Paste both into window.PD_FRIENDS below. NEVER use the secret or service_role key: this file is public.
+   5. Commit index.html. Use a desktop text editor, since this file is too big for comfortable web editing.
+   6. Test with two different browsers: join in both, add one by the other's code, finish a focus session.
+
+  FOR WHOEVER EDITS THE CODE:
+   - Search for "// ---------------------------------------------------------------- friends" for the app code.
+   - Player identity is a random key kept in the saved state (state.friends), so it travels with backups.
+   - Only daily focus totals, streak, name and trainer sprite are sent. Scores are self-reported.
+   - If you change a database function's arguments, drop the old function first (see pd_sync in the script).
+================================================================= -->
+<script>
+window.PD_FRIENDS = {
+  url: "",  // Project URL, like https://abcdefgh.supabase.co
+  key: ""   // publishable key (sb_publishable_...) or legacy anon public key
+};
+</script>
+<!-- the database script; the browser never runs this block -->
+<script type="text/plain" id="friends-setup-sql">
+-- PocketDex friends. Paste into Supabase > SQL Editor > New query, then press Run.
+-- Safe to run again. The tables are closed to the public; the app can only call the functions below.
+create table if not exists public.pd_players (
+  id uuid primary key default gen_random_uuid(),
+  key_hash bytea not null unique,
+  code text not null unique,
+  name text not null,
+  pic text,
+  streak int not null default 0,
+  streak_day date,
+  updated_at timestamptz not null default now()
+);
+create table if not exists public.pd_days (
+  player uuid not null references public.pd_players(id) on delete cascade,
+  day date not null,
+  minutes int not null default 0,
+  caught int not null default 0,
+  shiny int not null default 0,
+  primary key (player, day)
+);
+create table if not exists public.pd_friends (
+  a uuid not null references public.pd_players(id) on delete cascade,
+  b uuid not null references public.pd_players(id) on delete cascade,
+  primary key (a, b)
+);
+alter table public.pd_players add column if not exists pic text;
+drop function if exists public.pd_sync(text, text, int, int, date, jsonb);
+alter table public.pd_players enable row level security;
+alter table public.pd_days enable row level security;
+alter table public.pd_friends enable row level security;
+revoke all on public.pd_players, public.pd_days, public.pd_friends from anon, authenticated;
+
+create or replace function public.pd_me(p_key text) returns uuid
+language sql security definer set search_path = public as $$
+  select id from pd_players where key_hash = sha256(convert_to(p_key, 'utf8'));
+$$;
+
+create or replace function public.pd_code() returns text
+language plpgsql security definer set search_path = public as $$
+declare c text;
+begin
+  loop
+    select string_agg(substr('ABCDEFGHJKLMNPQRSTUVWXYZ23456789', 1 + floor(random() * 32)::int, 1), '')
+      into c from generate_series(1, 8);
+    exit when not exists (select 1 from pd_players where code = c);
+  end loop;
+  return c;
+end $$;
+
+-- create the player on first call, then keep name, trainer sprite, streak and daily totals up to date
+create or replace function public.pd_sync(p_key text, p_name text, p_pic text, p_streak int, p_streak_day date, p_days jsonb)
+returns json language plpgsql security definer set search_path = public as $$
+declare me uuid; nm text := left(coalesce(nullif(btrim(p_name), ''), 'Trainer'), 20); c text;
+begin
+  if length(coalesce(p_key, '')) < 32 then raise exception 'bad key'; end if;
+  me := pd_me(p_key);
+  if me is null then
+    insert into pd_players (key_hash, code, name) values (sha256(convert_to(p_key, 'utf8')), pd_code(), nm) returning id into me;
+  end if;
+  update pd_players set name = nm, pic = left(p_pic, 40),
+    streak = least(greatest(coalesce(p_streak, 0), 0), 10000), streak_day = p_streak_day, updated_at = now()
+    where id = me returning code into c;
+  insert into pd_days (player, day, minutes, caught, shiny)
+    select me, d.day,
+      least(greatest(coalesce(d.minutes, 0), 0), 1440),
+      least(greatest(coalesce(d.caught, 0), 0), 500),
+      least(greatest(coalesce(d.shiny, 0), 0), 500)
+    from jsonb_to_recordset(coalesce(p_days, '[]'::jsonb)) as d(day date, minutes int, caught int, shiny int)
+    where d.day is not null and d.day between current_date - 70 and current_date + 2
+    limit 75
+  -- greatest(): a second device with less history never lowers a total
+  on conflict (player, day) do update set
+    minutes = greatest(pd_days.minutes, excluded.minutes),
+    caught = greatest(pd_days.caught, excluded.caught),
+    shiny = greatest(pd_days.shiny, excluded.shiny);
+  return json_build_object('code', c);
+end $$;
+
+create or replace function public.pd_add_friend(p_key text, p_code text) returns json
+language plpgsql security definer set search_path = public as $$
+declare me uuid := pd_me(p_key); them uuid; nm text;
+begin
+  if me is null then raise exception 'unknown player'; end if;
+  select id, name into them, nm from pd_players where code = upper(btrim(p_code));
+  if them is null then raise exception 'no trainer has that code'; end if;
+  if them = me then raise exception 'that is your own code'; end if;
+  if (select count(*) from pd_friends where a = me) >= 100 or (select count(*) from pd_friends where a = them) >= 100 then
+    raise exception 'friend list is full';
+  end if;
+  insert into pd_friends values (me, them), (them, me) on conflict do nothing;
+  return json_build_object('name', nm);
+end $$;
+
+create or replace function public.pd_remove_friend(p_key text, p_friend uuid) returns void
+language sql security definer set search_path = public as $$
+  delete from pd_friends where (a = pd_me(p_key) and b = p_friend) or (b = pd_me(p_key) and a = p_friend);
+$$;
+
+create or replace function public.pd_new_code(p_key text) returns json
+language sql security definer set search_path = public as $$
+  update pd_players set code = pd_code() where id = pd_me(p_key) returning json_build_object('code', code);
+$$;
+
+create or replace function public.pd_board(p_key text, p_from date, p_to date, p_today date) returns json
+language plpgsql security definer set search_path = public as $$
+declare me uuid := pd_me(p_key);
+begin
+  if me is null then raise exception 'unknown player'; end if;
+  return (
+    select coalesce(json_agg(r), '[]'::json) from (
+      select p.id, p.name, p.pic, p.id = me as me,
+        case when p.streak_day >= p_today - 1 then p.streak else 0 end as streak,
+        coalesce(sum(d.minutes), 0) as minutes,
+        coalesce(sum(d.caught), 0) as caught,
+        coalesce(sum(d.shiny), 0) as shiny
+      from pd_players p
+      left join pd_days d on d.player = p.id and d.day between p_from and p_to
+      where p.id = me or p.id in (select b from pd_friends where a = me)
+      group by p.id
+    ) r
+  );
+end $$;
+
+create or replace function public.pd_leave(p_key text) returns void
+language sql security definer set search_path = public as $$
+  delete from pd_players where id = pd_me(p_key);
+$$;
+
+revoke execute on function public.pd_me(text), public.pd_code() from public, anon, authenticated;
+grant execute on function
+  public.pd_sync(text, text, text, int, date, jsonb), public.pd_add_friend(text, text),
+  public.pd_remove_friend(text, uuid), public.pd_new_code(text),
+  public.pd_board(text, date, date, date), public.pd_leave(text) to anon;
+notify pgrst, 'reload schema';
+</script>
+<!-- ================= END FRIENDS SETUP ================= -->
+<meta name="theme-color" content="#13141a">
   <meta name="description" content="PocketDex: a quiet Pokedex companion. All 1025 Pokemon, a pixel-art meadow where your catches wander, focus sessions that catch Pokemon, habit training and a photo Field Dex.">
   <meta name="claude:search" content="Unofficial fan recreation of PocketDex: a calm pixel-sprite Pokedex for focus and study. Daily encounter that depends on your streak, shiny and legendary odds, monthly activity heatmap, nine regions of badges, starter buddy that levels and evolves, pixel-art meadow. Dark theme by default.">
 <title>PocketDex: a quiet Pokedex companion for habits and focus</title>
@@ -1377,6 +1542,28 @@ html:has(#modal:not([hidden])) { overflow: hidden; }
 #view .stage.hero[data-phase="night"] .stage-caption :is(.stage-title,.eyebrow){text-shadow:2px 0 #101226,-2px 0 #101226,0 2px #101226,0 -2px #101226,1px 1px #101226,-1px -1px #101226,1px -1px #101226,-1px 1px #101226,0 0 10px #101226}
 :root[data-theme="dark"] .meadow-canvas{filter:brightness(.86) saturate(.95)}
 </style>
+<style>
+.board-panel>.row{margin-bottom:10px;flex-wrap:wrap;gap:8px}
+#view .chip-pick[aria-pressed="true"]{background:var(--pick);color:var(--pick-text)}
+.board{list-style:none;margin:0;padding:0;display:grid;gap:8px}
+.board li{display:grid;grid-template-columns:2ch 40px minmax(0,1fr) auto 28px;align-items:center;gap:8px;padding:8px 10px;border:2px solid var(--line);border-radius:8px}
+.board li.me{border-color:var(--pick);background:var(--surface-2)}
+.board img{image-rendering:pixelated;object-fit:contain}.board .who{overflow-wrap:anywhere}.board .score{white-space:nowrap}
+.unfriend{background:none;border:0;color:var(--muted);cursor:pointer;padding:6px}
+[data-join],[data-add],[data-rename]{gap:8px}[data-join] input,[data-add] input,[data-rename] input{flex:1;min-width:0}
+#view [data-add] input{text-transform:uppercase}
+.my-code{font-family:var(--game);font-size:1.5rem;letter-spacing:.12em;user-select:all}
+#hdr-caught{white-space:nowrap}@media (max-width:460px){.hdr-track{display:none}}
+#view .board-panel .chip-pick{padding-left:10px;padding-right:10px}.board-panel>.row{column-gap:6px}
+.preview .unfriend{visibility:hidden}.friend-row{gap:8px}.friend-row input{flex:1;min-width:0}
+a.icon-toggle{display:inline-flex;align-items:center;color:inherit}
+</style>
+<style>
+/* home meadow: same double frame as the other cards, and no pale haze in dark mode */
+#view .stage.hero{border:2px solid #3b3c42;border-radius:16px;box-shadow:none}
+:root[data-theme="dark"] #view .stage.hero::before{background:linear-gradient(180deg,rgba(8,9,14,.6),rgba(8,9,14,0))}
+:root[data-theme="dark"] #view .stage.hero .stage-caption :is(.stage-title,.eyebrow){color:#fff;text-shadow:0 2px 0 #101226,0 0 8px #101226}
+</style>
 </head>
 <body>
   <a class="skip" href="#view">Skip to content</a>
@@ -1389,6 +1576,9 @@ html:has(#modal:not([hidden])) { overflow: hidden; }
       <span class="hdr-track" aria-hidden="true"><span id="hdr-bar"></span></span>
       <span class="hdr-label">Caught</span><b id="hdr-caught">0 / 1025</b>
     </div>
+    <a class="icon-toggle" href="#/friends" aria-label="Friends" title="Friends">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="8" cy="9" r="3"/><circle cx="16.5" cy="10" r="2.5"/><path d="M3 19c.6-3 2.7-4.5 5-4.5s4.4 1.5 5 4.5M14 15.2c3-.7 5.8.9 6.5 3.8"/></svg>
+    </a>
     <button class="icon-toggle" id="sound-toggle" type="button" aria-pressed="true" data-silent aria-label="Sound">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z"/><path class="wave" d="M15.5 9a4 4 0 0 1 0 6M18 6.5a7.5 7.5 0 0 1 0 11"/></svg>
       <span id="sound-label">Sound on</span>
@@ -2199,6 +2389,7 @@ window.OW_DATA={"1":["iVBORw0KGgoAAAANSUhEUgAAAMAAAAAgBAMAAAC2tmq2AAAAJFBMVEXQ+L
   function save() {
     try {
       store.setItem(STORAGE_KEY, JSON.stringify(state));
+      friendsDirty();
     } catch (error) {
       toast("Storage is full. Export a backup from the Trainer page.");
     }
@@ -3076,8 +3267,8 @@ window.OW_DATA={"1":["iVBORw0KGgoAAAANSUhEUgAAAMAAAAAgBAMAAAC2tmq2AAAAJFBMVEXQ+L
   }
 
   // ---------------------------------------------------------------- router
-  const ROUTES = ["today", "meadow", "dex", "focus", "goal", "team", "trainer", "more"];
-  const TAB_FOR = { meadow: "more", team: "more" };
+  const ROUTES = ["today", "meadow", "dex", "focus", "goal", "team", "trainer", "friends", "more"];
+  const TAB_FOR = { meadow: "more", team: "more", friends: "more" };
   function parseRoute() {
     const hash = location.hash.replace(/^#\/?/, "");
     const [path, query] = hash.split("?");
@@ -3380,6 +3571,7 @@ window.OW_DATA={"1":["iVBORw0KGgoAAAANSUhEUgAAAMAAAAAgBAMAAAC2tmq2AAAAJFBMVEXQ+L
       const items = [
         ["#/meadow", ICON.meadow, "The Meadow", "A safari zone with six climates for your caught Pokémon, with day and night."],
         ["#/team", ICON.team, "Team builder", "Six slots, weaknesses and coverage."],
+        ["#/friends", ICON.team, "Friends", "Weekly and monthly leaderboards."],
       ];
       return `
       <section class="page-head"><h1>More</h1><p class="lead">Colours, backgrounds, the meadow, your team and your saved data.</p></section>
@@ -3453,6 +3645,210 @@ window.OW_DATA={"1":["iVBORw0KGgoAAAANSUhEUgAAAMAAAAAgBAMAAAC2tmq2AAAAJFBMVEXQ+L
   }
 
   // ---- Today
+  // ---------------------------------------------------------------- friends
+  const FRIEND_METRICS = [["minutes", "Focus"], ["caught", "Caught"], ["streak", "Streak"], ["shiny", "Shinies"]];
+  let boardSpan = "week", boardMetric = "minutes", syncTimer = 0, lastSent = "";
+  const friendsConfig = () => { const c = window.PD_FRIENDS || {}; return c.url && c.key ? c : null; };
+
+  async function friendsCall(fn, args) {
+    const c = friendsConfig();
+    const headers = { "Content-Type": "application/json", apikey: c.key };
+    if (c.key.startsWith("eyJ")) headers.Authorization = `Bearer ${c.key}`;
+    let res;
+    try { res = await fetch(`${c.url.replace(/\/+$/, "")}/rest/v1/rpc/${fn}`, { method: "POST", headers, body: JSON.stringify(Object.assign({ p_key: state.friends.key }, args)) }); }
+    catch (e) { throw new Error("Could not reach the friends server. Check your connection."); }
+    const text = await res.text();
+    let data = null;
+    try { data = text ? JSON.parse(text) : null; } catch (e) { /* not JSON */ }
+    if (!res.ok) throw new Error((data && data.message) || `Friends server error (${res.status}).`);
+    return data;
+  }
+
+  // daily totals from the focus log, from the start of last month
+  function friendsPayload() {
+    const now = new Date(), from = todayKey(new Date(now.getFullYear(), now.getMonth() - 1, 1)), days = {};
+    state.focusLog.forEach((e) => {
+      if (e.d < from) return;
+      const d = (days[e.d] = days[e.d] || { day: e.d, minutes: 0, caught: 0, shiny: 0 });
+      d.minutes += Math.round(e.minutes || 0);
+      if (e.result === "caught") { d.caught += 1; if (e.s) d.shiny += 1; }
+    });
+    const active = activeDays();
+    return {
+      p_name: state.friends.name,
+      p_pic: TRAINERS.includes(state.trainerPic) ? state.trainerPic : "teamrocket",
+      p_streak: streakFrom(active),
+      p_streak_day: active.has(todayKey()) ? todayKey() : dayOffset(todayKey(), -1),
+      p_days: Object.values(days),
+    };
+  }
+
+  async function friendsSync(force) {
+    if (!friendsConfig() || !state.friends) return;
+    const payload = friendsPayload(), stamp = JSON.stringify([state.friends.key, payload]);
+    if (!force && stamp === lastSent) return;
+    const out = await friendsCall("pd_sync", payload);
+    lastSent = stamp;
+    if (out && state.friends && state.friends.code !== out.code) { state.friends.code = out.code; save(); }
+  }
+
+  // called from save(); waits a little so a burst of changes is sent once
+  function friendsDirty() {
+    if (!state.friends || !friendsConfig()) return;
+    clearTimeout(syncTimer);
+    syncTimer = setTimeout(() => friendsSync().catch(() => {}), 3000);
+  }
+
+  function boardRange(span) {
+    const now = new Date(), y = now.getFullYear(), m = now.getMonth(), today = todayKey();
+    if (span === "month") return [todayKey(new Date(y, m, 1)), todayKey(new Date(y, m + 1, 0))];
+    const monday = dayOffset(today, -((now.getDay() + 6) % 7));
+    return [monday, dayOffset(monday, 6)];
+  }
+
+  function boardValue(metric, n) {
+    if (metric === "minutes") return n >= 60 ? `${Math.floor(n / 60)}h ${n % 60}m` : `${n}m`;
+    if (metric === "streak") return `${n} day${n === 1 ? "" : "s"}`;
+    return String(n);
+  }
+
+  function boardHtml(rows) {
+    const sorted = [...rows].sort((a, b) => b[boardMetric] - a[boardMetric] || a.name.localeCompare(b.name));
+    let rank = 0;
+    return `<ol class="board">${sorted.map((r, i) => {
+      if (!i || r[boardMetric] !== sorted[i - 1][boardMetric]) rank = i + 1;
+      const face = TRAINERS.includes(r.pic) ? `<img src="${trainerUrl(r.pic)}" alt="" width="40" height="40">` : "<i></i>";
+      return `<li class="${r.me ? "me" : ""}"><b class="rank">${rank}</b>${face}<span class="who">${esc(r.name)}${r.me ? " (you)" : ""}</span><b class="score">${boardValue(boardMetric, r[boardMetric])}</b>${r.me ? "<i></i>" : `<button type="button" class="unfriend" data-unfriend="${esc(r.id)}" data-name="${esc(r.name)}" aria-label="Remove ${esc(r.name)}">\u2715</button>`}</li>`;
+    }).join("")}</ol>${rows.length < 2 ? '<p class="muted">Just you so far. Send a friend your invite link to start competing.</p>' : ""}`;
+  }
+
+  // shown until a server is connected; every name and number here is made up
+  const SAMPLE_ROWS = {
+    week: [["Misty", "misty", 410, 9, 12, 0], ["You", "", 355, 8, 6, 1], ["Brock", "brock", 290, 6, 21, 0], ["May", "may", 145, 4, 3, 0]],
+    month: [["Misty", "misty", 1630, 37, 12, 2], ["You", "", 1480, 33, 6, 1], ["Brock", "brock", 1710, 35, 21, 1], ["May", "may", 620, 15, 3, 0]],
+  };
+  const sampleRows = () => SAMPLE_ROWS[boardSpan].map(([name, pic, minutes, caught, streak, shiny]) => ({ id: name, name: name === "You" ? "Trainer" : name, me: name === "You", pic: name === "You" ? (TRAINERS.includes(state.trainerPic) ? state.trainerPic : "teamrocket") : pic, minutes, caught, streak, shiny }));
+  const previewHtml = () => `<section class="panel board-panel preview"><p class="muted small">Preview with made-up friends. Nothing here is real or saved.</p>
+    <div class="row">${chips("data-span", [["week", "This week"], ["month", "This month"]], boardSpan)}</div>
+    <div class="row">${chips("data-metric", FRIEND_METRICS, boardMetric)}</div>
+    <div data-board>${boardHtml(sampleRows())}</div></section>
+    <section class="panel preview"><h3>Add a friend</h3>
+      <div class="row friend-row"><input class="field-input" placeholder="Friend's code" aria-label="Friend's code" disabled><button type="button" class="btn primary" disabled>Add</button></div>
+      <p>Your code: <b class="my-code">SAMPLE</b></p>
+      <div class="row"><button type="button" class="btn" disabled>Share invite link</button></div></section>`;
+
+  const chips = (attr, list, current) => list.map(([id, label]) => `<button type="button" class="btn sm chip-pick" ${attr}="${id}" aria-pressed="${id === current}">${label}</button>`).join("");
+
+  VIEWS.friends = {
+    html(route) {
+      const head = `<section class="page-head"><h1>Friends</h1><p class="lead">Weekly and monthly leaderboards with your friends.</p></section>`;
+      if (!friendsConfig()) return `${head}${previewHtml()}`;
+      const invite = (route.params.get("add") || "").toUpperCase().slice(0, 8);
+      if (!state.friends) return `${head}<section class="panel"><h3>Join friends</h3>
+        <p class="muted">Friends will see your name, trainer sprite, focus time, catches, shinies and streak. Nothing else is sent.</p>
+        <form class="row" data-join><input class="field-input" name="name" maxlength="20" required placeholder="Your trainer name" aria-label="Your trainer name" value="${esc(state.trainer === "Trainer" ? "" : state.trainer)}"><button class="btn primary">Join</button></form></section>`;
+      return `${head}
+        <section class="panel board-panel">
+          <div class="row">${chips("data-span", [["week", "This week"], ["month", "This month"]], boardSpan)}</div>
+          <div class="row">${chips("data-metric", FRIEND_METRICS, boardMetric)}</div>
+          <p class="muted small" data-note></p>
+          <div data-board aria-live="polite"><p class="muted">Loading\u2026</p></div>
+        </section>
+        <section class="panel"><h3>Add a friend</h3>
+          <form class="row" data-add><input class="field-input" name="code" maxlength="8" required autocomplete="off" autocapitalize="characters" placeholder="Friend's code" aria-label="Friend's code" value="${esc(invite)}"><button class="btn primary">Add</button></form>
+          <p>Your code: <b class="my-code">${esc(state.friends.code || "\u2026")}</b></p>
+          <div class="row"><button type="button" class="btn" data-share>Share invite link</button><button type="button" class="btn ghost" data-newcode>New code</button></div>
+        </section>
+        <section class="panel"><h3>Your profile</h3>
+          <form class="row" data-rename><input class="field-input" name="name" maxlength="20" required aria-label="Your trainer name" value="${esc(state.friends.name)}"><button class="btn">Save name</button></form>
+          <p class="muted small">Your account key is included in your backup file. Import it on another device to stay the same trainer, and don't share that file.</p>
+          <div class="row"><button type="button" class="btn ghost danger" data-leave>Leave friends</button></div>
+        </section>`;
+    },
+    mount(view) {
+      if (!friendsConfig()) {
+        view.addEventListener("click", (event) => {
+          const b = event.target.closest("[data-span], [data-metric]");
+          if (!b) return;
+          if (b.dataset.span) boardSpan = b.dataset.span; else boardMetric = b.dataset.metric;
+          const y = window.scrollY; render(); window.scrollTo(0, y);
+        });
+        return;
+      }
+      let rows = null;
+      const board = () => view.querySelector("[data-board]");
+      const fail = (e) => toast(e.message);
+      const note = () => {
+        const [from, to] = boardRange(boardSpan), f = (k) => new Date(`${k}T00:00`).toLocaleDateString(undefined, { day: "numeric", month: "short" });
+        const el = view.querySelector("[data-note]");
+        if (el) el.textContent = boardMetric === "streak" ? "Current streak, counted in days in a row." : `${f(from)} to ${f(to)}. Counts focus sessions only.`;
+      };
+      const load = async () => {
+        if (!board()) return;
+        const span = boardSpan;
+        try {
+          await friendsSync();
+          const code = view.querySelector(".my-code");
+          if (code) code.textContent = state.friends.code;
+          const [p_from, p_to] = boardRange(span);
+          const out = await friendsCall("pd_board", { p_from, p_to, p_today: todayKey() });
+          if (view.isConnected && span === boardSpan) { rows = out; board().innerHTML = boardHtml(rows); }
+        } catch (e) {
+          if (view.isConnected && board()) board().innerHTML = `<p class="muted">${esc(e.message)}</p><button type="button" class="btn sm" data-retry>Try again</button>`;
+        }
+      };
+      view.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const form = event.target, value = (form.elements[0].value || "").trim(), button = form.querySelector("button");
+        if (!value) return;
+        button.disabled = true;
+        try {
+          if (form.hasAttribute("data-join")) {
+            const bytes = crypto.getRandomValues(new Uint8Array(24));
+            state.friends = { key: [...bytes].map((b) => b.toString(16).padStart(2, "0")).join(""), name: value, code: "" };
+            try { await friendsSync(true); } catch (e) { delete state.friends; throw e; }
+            save(); render();
+          } else if (form.hasAttribute("data-add")) {
+            await friendsSync();
+            const out = await friendsCall("pd_add_friend", { p_code: value });
+            toast(`You and ${out.name} are now friends.`);
+            form.reset(); form.elements[0].value = "";
+            history.replaceState(null, "", "#/friends");
+            load();
+          } else {
+            state.friends.name = value; save(); await friendsSync(true); toast("Name saved."); load();
+          }
+        } catch (e) { fail(e); }
+        button.disabled = false;
+      });
+      view.addEventListener("click", async (event) => {
+        const b = event.target.closest("button");
+        if (!b) return;
+        try {
+          if (b.dataset.span || b.dataset.metric) {
+            if (b.dataset.span) boardSpan = b.dataset.span; else boardMetric = b.dataset.metric;
+            view.querySelectorAll("[data-span]").forEach((x) => x.setAttribute("aria-pressed", String(x.dataset.span === boardSpan)));
+            view.querySelectorAll("[data-metric]").forEach((x) => x.setAttribute("aria-pressed", String(x.dataset.metric === boardMetric)));
+            note();
+            if (b.dataset.span) load(); else if (rows) board().innerHTML = boardHtml(rows);
+          } else if (b.hasAttribute("data-retry")) load();
+          else if (b.dataset.unfriend) {
+            if (confirm(`Remove ${b.dataset.name} from your friends?`)) { await friendsCall("pd_remove_friend", { p_friend: b.dataset.unfriend }); load(); }
+          } else if (b.hasAttribute("data-share")) {
+            const url = `${location.href.split("#")[0]}#/friends?add=${state.friends.code}`;
+            if (navigator.share) await navigator.share({ title: "Add me on PocketDex", url }).catch(() => {});
+            else { try { await navigator.clipboard.writeText(url); toast("Invite link copied."); } catch (e) { prompt("Copy your invite link", url); } }
+          } else if (b.hasAttribute("data-newcode")) {
+            if (confirm("Get a new code? Old invite links will stop working. Current friends stay.")) { state.friends.code = (await friendsCall("pd_new_code")).code; save(); render(); }
+          } else if (b.hasAttribute("data-leave")) {
+            if (confirm("Delete your friends profile and remove all friends? Your Pok\u00e9dex stays.")) { await friendsCall("pd_leave"); delete state.friends; lastSent = ""; save(); render(); }
+          }
+        } catch (e) { fail(e); }
+      });
+      if (state.friends) { note(); load(); }
+    },
+  };
+
   VIEWS.today = {
     html() {
       const key = todayKey();
@@ -5121,6 +5517,7 @@ window.OW_DATA={"1":["iVBORw0KGgoAAAANSUhEUgAAAMAAAAAgBAMAAAC2tmq2AAAAJFBMVEXQ+L
 
   checkBadges();
   render();
+  friendsDirty();
 })();
 </script>
 </body>
